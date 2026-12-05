@@ -3,6 +3,7 @@ from db import get_client, DEFAULT_DB, DEFAULT_COLLECTION
 from vectorsearch import VectorStore
 
 import os
+from pathlib import Path
 from dotenv import load_dotenv
 
 from datetime import datetime, timezone
@@ -11,10 +12,15 @@ from pydantic import BaseModel, ConfigDict, Field
 
 load_dotenv()
 
+
 class Source(BaseModel):
     filename: str
     path: str
+    file_uri: str = ""
     page: int
+    start_line: int = 1
+    start_char: int = 0
+    chunk_length: int = 0
 
 
 class DocumentChunk(BaseModel):
@@ -50,21 +56,65 @@ def ingest_pdfs(docs_path: str, replace: bool = True):
     )
     print("Loaded Documents.")
 
-    # data
-    content, metadatas = document_to_lists(docs)
+    base_path = Path(docs_path).resolve()
 
     ids = []
-    # MongoDB documents for injestion
+    # MongoDB documents for ingestion
     mongo_documents = []
     source_paths = set()
+    filtered_docs = []
+
+    char_cursor: dict[str, int] = {}
+    line_cursor: dict[str, int] = {}
+    page_chunk_counter: dict[tuple[str, int], int] = {}
+
+    # Check already-ingested files if replace=False
+    existing_sources: set[str] = set()
+    if not replace:
+        candidate_sources = {str(doc.metadata["source"]) for doc in docs}
+        if candidate_sources:
+            with get_client() as client:
+                col = client[DEFAULT_DB][DEFAULT_COLLECTION]
+                existing_sources = set(
+                    col.distinct(
+                        "source.filename",
+                        {"source.filename": {"$in": list(candidate_sources)}},
+                    )
+                )
 
     for doc in docs:
-
         source = str(doc.metadata["source"])
+        filename = Path(source).name
+        if not replace and source in existing_sources:
+            continue
 
-        page = doc.metadata.get("page", 1)
+        page = int(doc.metadata.get("page", 1))
+        if "chunk_id" in doc.metadata:
+            chunk_id = int(doc.metadata["chunk_id"])
+        else:
+            chunk_id = page_chunk_counter.get((source, page), 0)
+            page_chunk_counter[(source, page)] = chunk_id + 1
 
-        chunk_id = doc.metadata.get("chunk_id", 0)
+        start_char = char_cursor.get(source, 0)
+        start_line = line_cursor.get(source, 1)
+        chunk_length = len(doc.page_content)
+
+        char_cursor[source] = start_char + chunk_length
+        line_cursor[source] = start_line + doc.page_content.count("\n") + 1
+
+        file_path = base_path if base_path.is_file() else (base_path / filename)
+        file_uri = file_path.as_uri()
+
+        # Enrich metadata stored in ChromaDB
+        doc.metadata.update({
+            "filename": filename,
+            "file_uri": file_uri,
+            "page": page,
+            "start_line": start_line,
+            "start_char": start_char,
+            "chunk_length": chunk_length,
+            "chunk_id": chunk_id,
+        })
 
         # ID format is load-bearing for dedup + external references.
         # Do not change without coordinating a full reindex.
@@ -76,24 +126,22 @@ def ingest_pdfs(docs_path: str, replace: bool = True):
 
         ids.append(doc_id)
         source_paths.add(source)
+        filtered_docs.append(doc)
 
         document_chunk = DocumentChunk(
             id=doc_id,
-
             document_id=source,
-
             content=doc.page_content,
-
-            source={
-                "filename": source,
-                "path": os.path.join(
-                    docs_path,
-                    source
-                ),
-                "page": page
-            },
-
-            chunk_id=chunk_id
+            source=Source(
+                filename=filename,
+                path=str(file_path),
+                file_uri=file_uri,
+                page=page,
+                start_line=start_line,
+                start_char=start_char,
+                chunk_length=chunk_length,
+            ),
+            chunk_id=chunk_id,
         )
 
         # Convert Pydantic model -> MongoDB document
@@ -102,6 +150,12 @@ def ingest_pdfs(docs_path: str, replace: bool = True):
                 by_alias=True
             )
         )
+
+    if not filtered_docs:
+        print("No new documents to ingest.")
+        return
+
+    content, metadatas = document_to_lists(filtered_docs)
 
     print("Saving Documents to MongoDB....")
     with get_client() as client:
@@ -112,7 +166,7 @@ def ingest_pdfs(docs_path: str, replace: bool = True):
             deleted = collection.delete_many(
                 {"source.filename": {"$in": list(source_paths)}}
             )
-            print(f"Deleted {deleted.deleted_count} existing chunks for re-ingest.")
+            print(f"Deleted {deleted.deleted_count} existing chunks from MongoDB for re-ingest.")
 
         if mongo_documents:
             try:
@@ -128,6 +182,8 @@ def ingest_pdfs(docs_path: str, replace: bool = True):
     print("Saved Documents to MongoDB.")
 
     print("Ingesting Documents into VectorStore....")
+    if replace and source_paths:
+        vector_store.delete_by_source(collection_name, list(source_paths))
     vector_store.ingest(
         collection_name=collection_name,
         ids=ids,

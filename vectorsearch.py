@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 from langchain_ollama import OllamaEmbeddings
 from langchain_core.documents import Document
+from langchain_openai.embeddings import OpenAIEmbeddings
 from typing import List
 import uuid
 import array
@@ -13,10 +14,18 @@ def _chroma(path: str | Path | None = None):
         db_path = path or os.getenv("CHROMA_PATH", "./chroma")
         return chromadb.PersistentClient(path=str(db_path))
 
-def _embeddings() -> OllamaEmbeddings:
-    base = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
-    model = os.getenv("OLLAMA_EMBED_MODEL", "nomic-embed-text")
-    return OllamaEmbeddings(model=model,base_url=base)
+def _embeddings():
+    base = os.getenv("EMBED_MODEL_BASE_URL", "https://openrouter.ai/api/v1")
+    model = os.getenv("EMBED_MODEL", "nvidia/nemotron-3.5-embed-1b:free")
+    api_key = os.getenv("LLM_API_KEY")
+    # check_embedding_ctx_length=False sends raw strings instead of token IDs,
+    # which OpenRouter / Nvidia Nemotron embeddings require.
+    return OpenAIEmbeddings(
+        model=model,
+        api_key=api_key,
+        base_url=base,
+        check_embedding_ctx_length=False,
+    )
 
 class VectorStore:
     def __init__(self,path: str | Path | None = None):
@@ -50,3 +59,13 @@ class VectorStore:
             embeddings=embeddings,
             metadatas=metadatas
             )
+
+    def delete_by_source(self, collection_name: str, filenames: List[str]):
+        """Remove all existing vectors for the given source filenames."""
+        if not filenames:
+            return
+        collection = self.get_collection(collection_name)
+        if collection.count() == 0:
+            return
+        for filename in filenames:
+            collection.delete(where={"source": filename})
